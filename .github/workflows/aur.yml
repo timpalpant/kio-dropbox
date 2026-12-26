@@ -1,0 +1,163 @@
+name: AUR
+
+# Publishes to https://aur.archlinux.org/packages/kio-dropbox when a GitHub release
+# is published. The release has to be public first, because the AUR package
+# downloads its source archive.
+#
+# To ship a packaging fix between releases, raise pkgrel in
+# packaging/arch/kio-dropbox/PKGBUILD and run this by hand with "publish" ticked.
+# Without it, a manual run does everything except the final push.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to package, such as v1.2.3
+        required: true
+      publish:
+        description: Push to the AUR (otherwise a dry run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur
+
+jobs:
+  build:
+    name: Test the package
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RECIPE: packaging/arch/kio-dropbox/PKGBUILD
+    steps:
+      - name: Install the packaging tools
+        run: pacman -Syu --noconfirm --needed git
+
+      # The default branch rather than the tag, so that packaging fixes made
+      # after tagging are included. The version and checksum are set below.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.repository.default_branch || github.ref }}
+
+      - name: Update the PKGBUILD
+        run: |
+          version="${TAG#v}"
+          if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::$TAG is not a release tag"
+            exit 1
+          fi
+          useradd -m builder
+          pkg=/home/builder/pkg
+          mkdir "$pkg"
+          cp "$RECIPE" "$pkg/PKGBUILD"
+
+          archive="kio-dropbox-$version.tar.gz"
+          mkdir /tmp/release
+          cd /tmp/release
+          for file in "$archive" "$archive.sha256"; do
+            curl -fsSL --retry 5 --retry-all-errors -o "$file" \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$file"
+          done
+          sha256sum -c "$archive.sha256"
+          sum=$(sha256sum "$archive" | cut -d' ' -f1)
+
+          cd "$pkg"
+          # pkgrel counts packaging changes within one version.
+          if [ "$(sed -n 's/^pkgver=//p' PKGBUILD)" != "$version" ]; then
+            sed -i "s/^pkgver=.*/pkgver=$version/; s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+          fi
+          sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" PKGBUILD
+          grep -Fqx "pkgver=$version" PKGBUILD
+          grep -Fqx "sha256sums=('$sum')" PKGBUILD
+
+          chown -R builder "$pkg"
+          runuser -u builder -- makepkg --printsrcinfo > /tmp/srcinfo
+          install -o builder -m644 /tmp/srcinfo .SRCINFO
+
+      - name: Compare with the published package
+        run: |
+          full_version() {
+            sed -n 's/^\tpkgver = //p; s/^\tpkgrel = //p' "$1" | paste -sd-
+          }
+          git clone --quiet https://aur.archlinux.org/kio-dropbox.git /tmp/aur
+          cd /home/builder/pkg
+          new=$(full_version .SRCINFO)
+          old=$(full_version /tmp/aur/.SRCINFO)
+          echo "AUR has $old, this is $new"
+          if cmp PKGBUILD /tmp/aur/PKGBUILD && cmp .SRCINFO /tmp/aur/.SRCINFO; then
+            echo "::notice::kio-dropbox $new is already on the AUR"
+          elif [ "$(vercmp "$new" "$old")" -le 0 ]; then
+            echo "::error::$new differs from the AUR's $old but is not newer; raise pkgrel in $RECIPE"
+            exit 1
+          fi
+
+      - name: Build and test the package
+        run: |
+          cd /home/builder/pkg
+          mapfile -t deps < <(sed -nE 's/^\t(make|check)?depends = //p' .SRCINFO)
+          pacman -S --noconfirm --needed --asdeps "${deps[@]}"
+          runuser -u builder -- env HOME=/home/builder makepkg --noconfirm --noprogressbar
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aur
+          path: |
+            /home/builder/pkg/PKGBUILD
+            /home/builder/pkg/.SRCINFO
+          include-hidden-files: true
+          if-no-files-found: error
+
+  # Separate from the build, so that the key is never on a machine that has run
+  # downloaded code.
+  push:
+    name: Push to the AUR
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: aur
+          path: package
+
+      - name: Set up SSH
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          install -d -m700 ~/.ssh
+          (umask 077; printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur)
+          # The Ed25519 host key whose fingerprint is on the AUR's front page.
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > ~/.ssh/known_hosts
+          echo "GIT_SSH_COMMAND=ssh -i ~/.ssh/aur -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+
+      - name: Commit and push
+        run: |
+          git clone ssh://aur@aur.archlinux.org/kio-dropbox.git aur
+          cp package/PKGBUILD package/.SRCINFO aur/
+          cd aur
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "The AUR already has this version."
+          else
+            git diff --cached --stat
+            maintainer=$(sed -n 's/^# Maintainer: //p' PKGBUILD)
+            git config user.name "${maintainer% <*}"
+            email="${maintainer##*<}"
+            git config user.email "${email%>}"
+            version=$(sed -n 's/^\tpkgver = //p; s/^\tpkgrel = //p' .SRCINFO | paste -sd-)
+            git commit --quiet -m "Update to $version"
+          fi
+          if [ "$PUBLISH" = true ]; then
+            git push origin HEAD:master
+          else
+            git push --dry-run origin HEAD:master
+            echo "::notice::Dry run; nothing was pushed"
+          fi
