@@ -9,6 +9,9 @@ url='https://github.com/timpalpant/kio-dropbox'
 license=('GPL-2.0-or-later')
 
 depends=(
+  'glibc'
+  'libgcc'
+  'libstdc++'
   'qt6-base'
   'kio'
   'kwallet'
